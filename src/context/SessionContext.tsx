@@ -33,7 +33,7 @@ const INITIAL_INTAKE: GuidedIntakeState = {
   additionalNotes: "",
 };
 
-const ASSIST_TO_INTAKE_KEY: Partial<Record<AssistFieldKey, keyof GuidedIntakeState>> = {
+const ASSIST_TO_INTAKE_KEY: Record<AssistFieldKey, keyof GuidedIntakeState> = {
   category: "category",
   incidentLocation: "incidentLocation",
   incidentTime: "incidentTime",
@@ -98,6 +98,9 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
   const [confirmedFields, setConfirmedFields] = useState<
     Partial<Record<AssistFieldKey, boolean>>
   >({});
+  const [confirmedValues, setConfirmedValues] = useState<
+    Partial<Record<AssistFieldKey, string>>
+  >({});
   const [referenceId, setReferenceId] = useState("BS-POL-0000");
 
   useEffect(() => {
@@ -120,6 +123,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
     setReferenceId(createReferenceId(id));
     setCompiledStatement(null);
     setConfirmedFields({});
+    setConfirmedValues({});
   }, []);
 
   const swapLanguages = useCallback(() => {
@@ -135,11 +139,12 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       setIntake((prev) => ({ ...prev, ...patch }));
       const editedPatch: Partial<Record<keyof GuidedIntakeState, boolean>> = {};
       const confirmPatch: Partial<Record<AssistFieldKey, boolean>> = {};
+      const valuePatch: Partial<Record<AssistFieldKey, string>> = {};
 
       (Object.keys(patch) as Array<keyof GuidedIntakeState>).forEach((intakeKey) => {
         editedPatch[intakeKey] = true;
         if (markConfirmed) {
-          const val = patch[intakeKey]?.trim();
+          const val = patch[intakeKey]?.trim() ?? "";
           const assistEntry = (
             Object.entries(ASSIST_TO_INTAKE_KEY) as Array<
               [AssistFieldKey, keyof GuidedIntakeState]
@@ -147,6 +152,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
           ).find(([, mapped]) => mapped === intakeKey);
           if (assistEntry) {
             confirmPatch[assistEntry[0]] = Boolean(val);
+            valuePatch[assistEntry[0]] = val;
           }
         }
       });
@@ -154,20 +160,14 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       setManualEditedFields((prev) => ({ ...prev, ...editedPatch }));
       if (markConfirmed) {
         setConfirmedFields((prev) => ({ ...prev, ...confirmPatch }));
+        setConfirmedValues((prev) => ({ ...prev, ...valuePatch }));
       }
+      setCompiledStatement(null);
     },
     []
   );
 
-  const confirmAssistField = useCallback((key: AssistFieldKey) => {
-    setConfirmedFields((prev) => ({ ...prev, [key]: true }));
-  }, []);
-
-  const unconfirmAssistField = useCallback((key: AssistFieldKey) => {
-    setConfirmedFields((prev) => ({ ...prev, [key]: false }));
-  }, []);
-
-  // Run deterministic Setu Assist analysis over confirmed messages & current intake
+  // Run deterministic Setu Assist analysis over verified messages & current intake
   const setuAssist = useMemo(
     () =>
       analyzeConversationForSetuAssist({
@@ -175,20 +175,34 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
         messages,
         intake,
         confirmedFields,
+        confirmedValues,
+        manualEditedFields,
       }),
-    [confirmedFields, deskId, intake, messages]
+    [confirmedFields, confirmedValues, deskId, intake, manualEditedFields, messages]
   );
 
-  // Auto-populate unedited Prepare Complaint fields whenever Setu Assist extracts new details
-  useEffect(() => {
-    if (messages.length === 0) return;
+  const confirmAssistField = useCallback(
+    (key: AssistFieldKey) => {
+      const val = setuAssist.fields.find((f) => f.key === key)?.value?.trim() ?? "";
+      setConfirmedFields((prev) => ({ ...prev, [key]: Boolean(val) }));
+      setConfirmedValues((prev) => ({ ...prev, [key]: val }));
+    },
+    [setuAssist.fields]
+  );
 
+  const unconfirmAssistField = useCallback((key: AssistFieldKey) => {
+    setConfirmedFields((prev) => ({ ...prev, [key]: false }));
+    setConfirmedValues((prev) => ({ ...prev, [key]: undefined }));
+  }, []);
+
+  // Auto-populate unedited Prepare Complaint fields whenever Setu Assist extracts or updates details
+  useEffect(() => {
     const patch: Partial<GuidedIntakeState> = {};
     for (const field of setuAssist.fields) {
       const intakeKey = ASSIST_TO_INTAKE_KEY[field.key];
       if (!intakeKey) continue;
       if (manualEditedFields[intakeKey]) continue;
-      if (field.value && field.value !== intake[intakeKey]) {
+      if (field.value !== intake[intakeKey]) {
         patch[intakeKey] = field.value;
       }
     }
@@ -196,16 +210,20 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
     if (Object.keys(patch).length > 0) {
       setIntake((prev) => ({ ...prev, ...patch }));
     }
-  }, [intake, manualEditedFields, messages.length, setuAssist.fields]);
+  }, [intake, manualEditedFields, setuAssist.fields]);
 
   const confirmAllExtractedFields = useCallback(() => {
     const nextConfirmed: Partial<Record<AssistFieldKey, boolean>> = {};
+    const nextValues: Partial<Record<AssistFieldKey, string>> = {};
     for (const field of setuAssist.fields) {
-      if (field.value.trim()) {
+      const clean = field.value.trim();
+      if (clean) {
         nextConfirmed[field.key] = true;
+        nextValues[field.key] = clean;
       }
     }
     setConfirmedFields((prev) => ({ ...prev, ...nextConfirmed }));
+    setConfirmedValues((prev) => ({ ...prev, ...nextValues }));
   }, [setuAssist.fields]);
 
   const callTranslateApi = useCallback(
@@ -257,8 +275,6 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       setTranslatingRole(role);
 
       try {
-        // Always capture English semantics when translating between two non-English languages
-        // so deterministic Setu Assist works reliably across all 13 Indian languages.
         const needBridge = sourceLanguage !== "en" && targetLanguage !== "en";
         const result = await callTranslateApi(
           trimmed,
@@ -287,6 +303,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
         };
 
         setMessages((prev) => [...prev, message]);
+        setCompiledStatement(null);
         return message;
       } catch (err) {
         setLastError(err instanceof Error ? err.message : "Translation failed.");
@@ -305,6 +322,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
         m.id === id ? { ...m, pinnedToStatement: !m.pinnedToStatement } : m
       )
     );
+    setCompiledStatement(null);
   }, []);
 
   const toggleMessageConfirmed = useCallback((id: string) => {
@@ -315,6 +333,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
           : m
       )
     );
+    setCompiledStatement(null);
   }, []);
 
   const compileStatement = useCallback(async (): Promise<BilingualStatementData> => {
@@ -366,6 +385,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
     setIntake(INITIAL_INTAKE);
     setManualEditedFields({});
     setConfirmedFields({});
+    setConfirmedValues({});
     setCompiledStatement(null);
     setLastError(null);
     setReferenceId(createReferenceId(deskId));
@@ -380,6 +400,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       setIntake(INITIAL_INTAKE);
       setManualEditedFields({});
       setConfirmedFields({});
+      setConfirmedValues({});
       setCompiledStatement(null);
 
       const desk = SERVICE_DESKS[deskId];

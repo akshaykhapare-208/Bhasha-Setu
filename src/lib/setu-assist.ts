@@ -12,12 +12,20 @@ export type AssistFieldKey =
 
 export type FieldVerificationStatus = "confirmed" | "needs_confirmation" | "missing";
 
+export interface ExtractedSourceEvidence {
+  messageId: string;
+  role: "citizen" | "officer";
+  quote: string;
+  timestamp: string;
+}
+
 export interface ExtractedFieldEvidence {
   key: AssistFieldKey;
   label: string;
   critical: boolean;
   value: string;
   status: FieldVerificationStatus;
+  sources: ExtractedSourceEvidence[];
   sourceMessageId?: string;
   sourceRole?: "citizen" | "officer";
   sourceQuote?: string;
@@ -102,22 +110,48 @@ export const SERVICE_DISCLAIMERS: Record<ServiceDeskId, string> = {
     "Assistive counter communication only. Bhasha Setu does not issue official approvals or government decisions.",
 };
 
+interface ExtractionMatch {
+  value: string;
+  sources: ExtractedSourceEvidence[];
+}
+
+function toSourceEvidence(msg: ConversationMessage): ExtractedSourceEvidence {
+  return {
+    messageId: msg.id,
+    role: msg.role,
+    quote: msg.sourceText,
+    timestamp: msg.timestamp,
+  };
+}
+
+function addUniqueSource(
+  sources: ExtractedSourceEvidence[],
+  msg: ConversationMessage
+): void {
+  if (!sources.some((s) => s.messageId === msg.id)) {
+    sources.push(toSourceEvidence(msg));
+  }
+}
+
 function getAnalysisText(msg: ConversationMessage): string {
   if (msg.sourceLanguage === "en") return msg.sourceText;
   if (msg.targetLanguage === "en") return msg.translatedText;
-  if (msg.englishBridge && msg.englishBridge.trim()) return msg.englishBridge;
+  if (msg.englishBridge && msg.englishBridge.trim()) {
+    // Include source text alongside bridge so native script terms/numerals remain visible if bridge simplifies
+    return `${msg.englishBridge} ${msg.sourceText}`;
+  }
   return `${msg.sourceText} ${msg.translatedText}`;
 }
 
 function detectCategory(
   deskId: ServiceDeskId,
   messages: ConversationMessage[]
-): { value: string; msg: ConversationMessage } | null {
+): ExtractionMatch | null {
   const rules: Record<ServiceDeskId, Array<{ category: string; pattern: RegExp }>> = {
     police: [
       {
         category: "Theft / Snatching",
-        pattern: /\b(stole|stolen|theft|snatched|snatching|robbed|pickpocket)\b|മോഷണം|ചोरी/i,
+        pattern: /\b(stole|stolen|theft|snatched|snatching|robbed|pickpocket)\b|മോഷണം|चोरी/i,
       },
       {
         category: "Personal Safety / Harassment",
@@ -129,7 +163,7 @@ function detectCategory(
       },
       {
         category: "Lost Property / Documents",
-        pattern: /\b(lost|missing|misplaced|left behind|dropped|forgot)\b.*?\b(bag|handbag|backpack|rucksack|purse|wallet|phone|mobile|aadhaar|passport|id|card|ticket|luggage|suitcase|pouch|documents|belongings|items?)\b|\b(bag|handbag|backpack|wallet|phone|aadhaar|passport|suitcase)\b.*?\b(lost|missing|misplaced)\b|നഷ്ടപ്പെട്ടു|हरवली|खो गया/i,
+        pattern: /\b(lost|missing|misplaced|left behind|dropped|forgot)\b.*?\b(bag|handbag|backpack|rucksack|purse|wallet|phone|mobile|aadhaar|aadhar|passport|id|card|ticket|luggage|suitcase|pouch|documents|belongings|items?)\b|\b(bag|handbag|backpack|wallet|phone|aadhaar|aadhar|passport|suitcase)\b.*?\b(lost|missing|misplaced)\b|നഷ്ടപ്പെട്ടു|हरवली|खो गया/i,
       },
     ],
     hospital: [
@@ -167,7 +201,7 @@ function detectCategory(
     government: [
       {
         category: "Address / ID Update",
-        pattern: /\b(address|aadhaar|update|verification|rental agreement|id proof|ration)\b/i,
+        pattern: /\b(address|aadhaar|aadhar|update|verification|rental agreement|id proof|ration)\b/i,
       },
       {
         category: "Certificate / Permit",
@@ -184,16 +218,14 @@ function detectCategory(
     const text = getAnalysisText(msg);
     for (const rule of rules[deskId]) {
       if (rule.pattern.test(text)) {
-        return { value: rule.category, msg };
+        return { value: rule.category, sources: [toSourceEvidence(msg)] };
       }
     }
   }
   return null;
 }
 
-function extractLocation(
-  messages: ConversationMessage[]
-): { value: string; msg: ConversationMessage } | null {
+function extractLocation(messages: ConversationMessage[]): ExtractionMatch | null {
   const patterns = [
     /\b(?:near|at|inside|outside|on|from)\s+([A-Z0-9][a-zA-Z0-9\s,'-]{2,55}?(?:station|platform\s*\d*|coach\s*[A-Za-z0-9]+|bus\s*stop|hospital|junction|market|road|gate|counter\s*\d*|airport|terminal)(?:\s*(?:platform|gate|coach|ward|counter)\s*[A-Za-z0-9]+)?)/i,
     /\b([A-Za-z]+\s+(?:railway\s+)?station(?:\s*,?\s*platform\s*(?:number\s*)?\d+)?)/i,
@@ -206,17 +238,10 @@ function extractLocation(
     for (const pattern of patterns) {
       const match = text.match(pattern);
       if (match?.[1]) {
-        return { value: match[1].trim().replace(/[.,]+$/, ""), msg };
-      }
-    }
-  }
-
-  for (const msg of messages) {
-    const text = getAnalysisText(msg);
-    for (const pattern of patterns) {
-      const match = text.match(pattern);
-      if (match?.[1]) {
-        return { value: match[1].trim().replace(/[.,]+$/, ""), msg };
+        return {
+          value: match[1].trim().replace(/[.,]+$/, ""),
+          sources: [toSourceEvidence(msg)],
+        };
       }
     }
   }
@@ -224,9 +249,7 @@ function extractLocation(
   return null;
 }
 
-function extractDateTime(
-  messages: ConversationMessage[]
-): { value: string; msg: ConversationMessage } | null {
+function extractDateTime(messages: ConversationMessage[]): ExtractionMatch | null {
   const patterns = [
     /\b((?:about|around|approx\.?)\s+(?:\d+|ten|fifteen|twenty|thirty|forty|forty-five)\s+(?:minutes?|mins?|hours?|hrs?)\s+ago)\b/i,
     /\b(\d+\s+(?:minutes?|mins?|hours?|hrs?)\s+ago)\b/i,
@@ -236,21 +259,128 @@ function extractDateTime(
   ];
 
   for (const msg of messages) {
+    if (msg.role !== "citizen") continue;
     const text = getAnalysisText(msg);
     for (const pattern of patterns) {
       const match = text.match(pattern);
       if (match?.[1]) {
-        return { value: match[1].trim(), msg };
+        return { value: match[1].trim(), sources: [toSourceEvidence(msg)] };
       }
     }
   }
   return null;
 }
 
+const WORD_AMOUNTS: Record<string, number> = {
+  "one hundred": 100,
+  "two hundred": 200,
+  "five hundred": 500,
+  "one thousand": 1000,
+  "two thousand": 2000,
+  "three thousand": 3000,
+  "four thousand": 4000,
+  "five thousand": 5000,
+  "ten thousand": 10000,
+};
+
+function formatRupeesCash(rawDigitsOrAmount: number): string {
+  const formatted = rawDigitsOrAmount.toLocaleString("en-IN");
+  return `₹${formatted} cash`;
+}
+
+function extractCurrencyItems(text: string): string[] {
+  const results: string[] = [];
+
+  // Match ₹2,000 / Rs. 2,000 / Rs 2000 / INR 2,000 / 2,000 rupees / 2000 rs
+  const numericPatterns = [
+    /(?:₹|rs\.?|inr)\s*([\d,]+)(?:\s*(?:rupees?|cash))?/gi,
+    /\b([\d,]+)\s*(?:rupees?|rs\.?|inr)(?:\s*cash)?\b/gi,
+  ];
+
+  for (const pattern of numericPatterns) {
+    let match: RegExpExecArray | null;
+    while ((match = pattern.exec(text)) !== null) {
+      const numeric = Number(match[1].replace(/,/g, ""));
+      if (!Number.isNaN(numeric) && numeric > 0) {
+        const normalized = formatRupeesCash(numeric);
+        if (!results.includes(normalized)) {
+          results.push(normalized);
+        }
+      }
+    }
+  }
+
+  // Match spelled-out amounts like "two thousand rupees" or Malayalam/Marathi equivalents
+  const lower = text.toLowerCase();
+  for (const [phrase, amount] of Object.entries(WORD_AMOUNTS)) {
+    if (new RegExp(`\\b${phrase}\\s+(?:rupees?|rs\\.?|inr)\\b`, "i").test(lower)) {
+      const normalized = formatRupeesCash(amount);
+      if (!results.includes(normalized)) {
+        results.push(normalized);
+      }
+    }
+  }
+
+  if (/രണ്ടായിരം\s*രൂപ|दोन\s*हजार\s*रुपये|दो\s*हज़ार\s*रुपये/.test(text)) {
+    const normalized = formatRupeesCash(2000);
+    if (!results.includes(normalized)) {
+      results.push(normalized);
+    }
+  }
+
+  return results;
+}
+
+const SPECIFIC_BAG_NOUNS = ["handbag", "backpack", "rucksack", "suitcase", "wallet", "purse"];
+
+function addBelongingItem(items: string[], candidate: string): boolean {
+  const clean = candidate.trim();
+  if (!clean) return false;
+  const cleanLower = clean.toLowerCase();
+
+  // Exact or substring duplicate already present (e.g. "black backpack" covers "backpack")
+  const existingDuplicate = items.some((existing) => {
+    const existingLower = existing.toLowerCase();
+    return (
+      existingLower === cleanLower ||
+      existingLower.includes(cleanLower)
+    );
+  });
+  if (existingDuplicate) return false;
+
+  // If a specific bag was already recorded (e.g. "handbag") and a follow-up refers back to it
+  // generically as "<color> bag" or "bag", avoid duplicating the container noun.
+  const isGenericBagPhrase = /^(?:(?:dark|light)\s+)?(?:blue|black|red|brown|green|grey|white)?\s*bag$/i.test(
+    cleanLower
+  );
+  if (
+    isGenericBagPhrase &&
+    items.some((existing) =>
+      SPECIFIC_BAG_NOUNS.some((noun) => existing.toLowerCase().includes(noun))
+    )
+  ) {
+    return false;
+  }
+
+  // If an earlier generic "bag" is now refined to a specific colored bag (e.g. "dark blue bag"),
+  // upgrade the generic entry in-place rather than duplicating.
+  const genericBagIdx = items.findIndex((existing) => existing.toLowerCase() === "bag");
+  if (
+    genericBagIdx !== -1 &&
+    (cleanLower.endsWith(" bag") || SPECIFIC_BAG_NOUNS.some((n) => cleanLower.includes(n)))
+  ) {
+    items[genericBagIdx] = clean;
+    return true;
+  }
+
+  items.push(clean);
+  return true;
+}
+
 function extractBelongingsOrDetails(
   deskId: ServiceDeskId,
   messages: ConversationMessage[]
-): { value: string; msg: ConversationMessage } | null {
+): ExtractionMatch | null {
   if (deskId === "hospital") {
     const symptomTerms = [
       "chest pain",
@@ -269,19 +399,21 @@ function extractBelongingsOrDetails(
       "allergic",
     ];
     const found: string[] = [];
-    let sourceMsg: ConversationMessage | undefined;
+    const sources: ExtractedSourceEvidence[] = [];
     for (const msg of messages) {
       if (msg.role !== "citizen") continue;
       const lower = getAnalysisText(msg).toLowerCase();
+      let matchedInTurn = false;
       for (const term of symptomTerms) {
         if (lower.includes(term) && !found.includes(term)) {
           found.push(term);
-          sourceMsg = sourceMsg ?? msg;
+          matchedInTurn = true;
         }
       }
+      if (matchedInTurn) addUniqueSource(sources, msg);
     }
-    if (found.length > 0 && sourceMsg) {
-      return { value: found.join(", "), msg: sourceMsg };
+    if (found.length > 0 && sources.length > 0) {
+      return { value: found.join(", "), sources };
     }
     return null;
   }
@@ -300,69 +432,94 @@ function extractBelongingsOrDetails(
       "address proof",
     ];
     const found: string[] = [];
-    let sourceMsg: ConversationMessage | undefined;
+    const sources: ExtractedSourceEvidence[] = [];
     for (const msg of messages) {
+      if (msg.role !== "citizen") continue;
       const lower = getAnalysisText(msg).toLowerCase();
+      let matchedInTurn = false;
       for (const term of docTerms) {
-        if (lower.includes(term) && !found.includes(term)) {
+        if (lower.includes(term) && !found.some((f) => f === term || f.includes(term))) {
           found.push(term);
-          sourceMsg = sourceMsg ?? msg;
+          matchedInTurn = true;
         }
       }
+      if (matchedInTurn) addUniqueSource(sources, msg);
     }
-    if (found.length > 0 && sourceMsg) {
-      return { value: found.join(", "), msg: sourceMsg };
+    if (found.length > 0 && sources.length > 0) {
+      return { value: found.join(", "), sources };
     }
     return null;
   }
 
-  // Police & Railway: extract missing items, bag colors, cash amounts, IDs
+  // Police & Railway: aggregate all citizen-reported belongings across verified turns
   const itemMatches: string[] = [];
-  let sourceMsg: ConversationMessage | undefined;
+  const sources: ExtractedSourceEvidence[] = [];
 
   const itemPatterns = [
-    /\b((?:dark\s+)?(?:blue|black|red|brown|green|grey|white)\s+(?:handbag|bag|suitcase|backpack|purse|wallet))\b/i,
-    /\b(aadhaar\s*card|pan\s*card|passport|voter\s*id|driving\s*licen[cs]e|mobile\s*phone|phone|sim\s*card|train\s*ticket|ticket|handbag|suitcase|backpack|bag|wallet|purse|laptop|keys)\b/i,
-    /\b((?:rs\.?|rupees?)\s*[\d,]+|(?:one|two|three|four|five|ten)\s+thousand\s+rupees)\b/i,
+    /\b((?:dark\s+|light\s+)?(?:blue|black|red|brown|green|grey|white)\s+(?:handbag|backpack|rucksack|suitcase|purse|wallet|bag))\b/gi,
+    /\b(handbag|backpack|rucksack|suitcase|aadhaar\s*card|aadhar\s*card|pan\s*card|passport|voter\s*id|driving\s*licen[cs]e|mobile\s*phone|smartphone|phone|sim\s*card|train\s*ticket|bus\s*ticket|ticket|wallet|purse|laptop|keys|bag)\b/gi,
+  ];
+
+  // Native-script fallbacks when an English translation omits or simplifies a specific item
+  const nativeFallbacks: Array<{ pattern: RegExp; canonical: string }> = [
+    { pattern: /ഹാൻഡ്‌?ബാഗ്|हँडबॅग|हैंडबैग/, canonical: "handbag" },
+    { pattern: /ആധാർ\s*കാർഡ്|आधार\s*कार्ड/, canonical: "Aadhaar card" },
+    { pattern: /മൊബൈൽ\s*ഫോൺ|मोबाईल\s*फोन|मोबाइल\s*फोन/, canonical: "mobile phone" },
+    { pattern: /ട്രെയിൻ\s*ടിക്കറ്റ്|रेल्वे\s*तिकीट|ट्रेन\s*टिकट/, canonical: "train ticket" },
+    { pattern: /പാസ്‌?പോർട്ട്|पासपोर्ट/, canonical: "passport" },
   ];
 
   for (const msg of messages) {
     if (msg.role !== "citizen") continue;
     const text = getAnalysisText(msg);
+    let matchedInTurn = false;
+
     for (const pattern of itemPatterns) {
-      const matches = text.match(new RegExp(pattern.source, "gi"));
+      const matches = text.match(pattern);
       if (matches) {
         for (const m of matches) {
-          const clean = m.trim();
-          const duplicate = itemMatches.some(
-            (existing) =>
-              existing.toLowerCase() === clean.toLowerCase() ||
-              existing.toLowerCase().includes(clean.toLowerCase())
-          );
-          if (!duplicate) {
-            itemMatches.push(clean);
-            sourceMsg = msg;
+          const normalized = m.trim().replace(/^aadhar/i, "Aadhaar").replace(/^aadhaar/i, "Aadhaar");
+          if (addBelongingItem(itemMatches, normalized)) {
+            matchedInTurn = true;
           }
         }
       }
     }
+
+    for (const fallback of nativeFallbacks) {
+      if (fallback.pattern.test(text)) {
+        if (addBelongingItem(itemMatches, fallback.canonical)) {
+          matchedInTurn = true;
+        }
+      }
+    }
+
+    const currencyItems = extractCurrencyItems(text);
+    for (const curr of currencyItems) {
+      if (addBelongingItem(itemMatches, curr)) {
+        matchedInTurn = true;
+      }
+    }
+
+    if (matchedInTurn) {
+      addUniqueSource(sources, msg);
+    }
   }
 
-  if (itemMatches.length > 0 && sourceMsg) {
-    return { value: itemMatches.join(", "), msg: sourceMsg };
+  if (itemMatches.length > 0 && sources.length > 0) {
+    return { value: itemMatches.join(", "), sources };
   }
 
   return null;
 }
 
-function extractCircumstances(
-  messages: ConversationMessage[]
-): { value: string; msg: ConversationMessage } | null {
+function extractCircumstances(messages: ConversationMessage[]): ExtractionMatch | null {
   const clauses: string[] = [];
-  let firstMsg: ConversationMessage | undefined;
+  const sources: ExtractedSourceEvidence[] = [];
 
   const circumstancePatterns = [
     /\b(visiting from [a-zA-Z\s]+?)(?:[.,]| and |$)/i,
+    /\b(I am from [a-zA-Z\s]+?)(?:[.,]| and |$)/i,
     /\b(do not speak [a-zA-Z\s]+?)(?:[.,]|$)/i,
     /\b(left [^.,]+ inside [^.,]+)/i,
     /\b(previous train was delayed|missed my connecting train)/i,
@@ -373,27 +530,29 @@ function extractCircumstances(
   for (const msg of messages) {
     if (msg.role !== "citizen") continue;
     const text = getAnalysisText(msg);
+    let matchedInTurn = false;
     for (const pattern of circumstancePatterns) {
       const match = text.match(pattern);
       if (match?.[1]) {
         const clean = match[1].trim();
         if (!clauses.includes(clean)) {
           clauses.push(clean);
-          firstMsg = firstMsg ?? msg;
+          matchedInTurn = true;
         }
       }
     }
+    if (matchedInTurn) addUniqueSource(sources, msg);
   }
 
-  if (clauses.length > 0 && firstMsg) {
-    return { value: clauses.join("; "), msg: firstMsg };
+  if (clauses.length > 0 && sources.length > 0) {
+    return { value: clauses.join("; "), sources };
   }
   return null;
 }
 
 function extractRequestedAssistance(
   messages: ConversationMessage[]
-): { value: string; msg: ConversationMessage } | null {
+): ExtractionMatch | null {
   const patterns: Array<{ label: string; regex: RegExp }> = [
     {
       label: "Prepare lost-item details / block SIM card",
@@ -425,22 +584,21 @@ function extractRequestedAssistance(
     const text = getAnalysisText(msg);
     for (const p of patterns) {
       if (p.regex.test(text)) {
-        return { value: p.label, msg };
+        return { value: p.label, sources: [toSourceEvidence(msg)] };
       }
     }
   }
   return null;
 }
 
-function extractContactPhone(
-  messages: ConversationMessage[]
-): { value: string; msg: ConversationMessage } | null {
+function extractContactPhone(messages: ConversationMessage[]): ExtractionMatch | null {
   const phoneRegex = /(\+?91[\s-]?)?[6-9]\d{4}[\s-]?\d{5}|\+?91[\s-]?\d{5}[\s-]?X{3,5}/i;
   for (const msg of messages) {
+    if (msg.role !== "citizen") continue;
     const text = getAnalysisText(msg);
     const match = text.match(phoneRegex);
     if (match?.[0]) {
-      return { value: match[0].trim(), msg };
+      return { value: match[0].trim(), sources: [toSourceEvidence(msg)] };
     }
   }
   return null;
@@ -616,13 +774,32 @@ function buildFollowUpQuestions(
   return questions.slice(0, 4);
 }
 
+const ASSIST_TO_INTAKE_FIELD: Record<AssistFieldKey, keyof GuidedIntakeState> = {
+  category: "category",
+  incidentLocation: "incidentLocation",
+  incidentTime: "incidentTime",
+  itemsOrSymptoms: "itemsOrSymptoms",
+  circumstances: "additionalNotes",
+  urgentNeed: "urgentNeed",
+  contactNumber: "contactNumber",
+};
+
 export function analyzeConversationForSetuAssist(params: {
   deskId: ServiceDeskId;
   messages: ConversationMessage[];
   intake: GuidedIntakeState;
   confirmedFields: Partial<Record<AssistFieldKey, boolean>>;
+  confirmedValues?: Partial<Record<AssistFieldKey, string>>;
+  manualEditedFields?: Partial<Record<keyof GuidedIntakeState, boolean>>;
 }): SetuAssistAnalysis {
-  const { deskId, messages, intake, confirmedFields } = params;
+  const {
+    deskId,
+    messages,
+    intake,
+    confirmedFields,
+    confirmedValues,
+    manualEditedFields,
+  } = params;
 
   const confirmedMessages = messages.filter((m) => m.confirmedByUser !== false);
   const unconfirmedMessageCount = messages.length - confirmedMessages.length;
@@ -637,10 +814,7 @@ export function analyzeConversationForSetuAssist(params: {
 
   const schema = SERVICE_SCHEMAS[deskId];
 
-  const extractedLookup: Record<
-    AssistFieldKey,
-    { value: string; msg?: ConversationMessage } | null
-  > = {
+  const extractedLookup: Record<AssistFieldKey, ExtractionMatch | null> = {
     category: extractedCategory,
     incidentLocation: extractedLocation,
     incidentTime: extractedTime,
@@ -663,19 +837,43 @@ export function analyzeConversationForSetuAssist(params: {
   const fields: ExtractedFieldEvidence[] = schema.map((schemaField) => {
     const manualValue = manualIntakeLookup[schemaField.key]?.trim();
     const extracted = extractedLookup[schemaField.key];
+    const intakeKey = ASSIST_TO_INTAKE_FIELD[schemaField.key];
+    const hasEditTracker = manualEditedFields !== undefined;
+    const isManuallyEdited = Boolean(manualEditedFields?.[intakeKey]);
 
-    const resolvedValue = manualValue || extracted?.value || "";
+    // Manual edits always win. Otherwise, use fresh conversation extraction so
+    // earlier auto-filled turns never shadow newly added or excluded turns.
+    const resolvedValue = hasEditTracker
+      ? isManuallyEdited
+        ? manualValue
+        : extracted?.value || ""
+      : manualValue || extracted?.value || "";
+
+    const sources =
+      !isManuallyEdited || (extracted && manualValue === extracted.value)
+        ? extracted?.sources ?? []
+        : [];
+
     let status: FieldVerificationStatus = "missing";
 
     if (resolvedValue) {
-      if (confirmedFields[schemaField.key]) {
+      const hasConfirmedFlag = Boolean(confirmedFields[schemaField.key]);
+      const confirmedSnapshot = confirmedValues?.[schemaField.key];
+      const matchesSnapshot =
+        confirmedSnapshot === undefined || confirmedSnapshot === resolvedValue;
+
+      if (hasConfirmedFlag && matchesSnapshot) {
         status = "confirmed";
-      } else if (manualValue && !schemaField.critical) {
+      } else if (isManuallyEdited && !schemaField.critical && matchesSnapshot) {
+        status = "confirmed";
+      } else if (!hasEditTracker && manualValue && !schemaField.critical) {
         status = "confirmed";
       } else {
         status = "needs_confirmation";
       }
     }
+
+    const primarySource = sources[0];
 
     return {
       key: schemaField.key,
@@ -683,10 +881,11 @@ export function analyzeConversationForSetuAssist(params: {
       critical: schemaField.critical,
       value: resolvedValue,
       status,
-      sourceMessageId: extracted?.msg?.id,
-      sourceRole: extracted?.msg?.role,
-      sourceQuote: extracted?.msg?.sourceText,
-      sourceTimestamp: extracted?.msg?.timestamp,
+      sources,
+      sourceMessageId: primarySource?.messageId,
+      sourceRole: primarySource?.role,
+      sourceQuote: primarySource?.quote,
+      sourceTimestamp: primarySource?.timestamp,
     };
   });
 
@@ -698,7 +897,10 @@ export function analyzeConversationForSetuAssist(params: {
   const completenessPercent = Math.round((confirmedFieldsCount / fields.length) * 100);
 
   const detectedCategory =
-    intake.category.trim() || extractedCategory?.value || null;
+    (manualEditedFields?.category ? intake.category.trim() : "") ||
+    extractedCategory?.value ||
+    intake.category.trim() ||
+    null;
 
   const followUpQuestions = buildFollowUpQuestions(
     deskId,

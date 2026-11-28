@@ -277,6 +277,168 @@ test("Setu Assist supports unseen fictional Hospital, Railway, and Govt Office i
   assert.match(govAnalysis.disclaimer, /does not issue official approvals/i);
 });
 
+test("Regression: 4-turn Police demo extracts handbag and all 4 contents with multi-source links, confirmation invalidation, exclusion, and manual edit preservation", () => {
+  const demoTurns = SERVICE_DESKS.police.demoScenario.turns;
+
+  const turn1: ConversationMessage = {
+    id: "demo-1",
+    role: "citizen",
+    sourceText: demoTurns[0].sourceTextByLang.ml,
+    sourceLanguage: "ml",
+    translatedText: "नमस्ते सर, मी केरळहून आले आहे.",
+    targetLanguage: "mr",
+    englishBridge: demoTurns[0].english,
+    engine: "wikimedia-mint",
+    model: "indictrans2-indic-indic",
+    latencyMs: 240,
+    timestamp: "07:10 PM",
+    confirmedByUser: true,
+  };
+
+  const turn2OfficerWithUnreportedItem: ConversationMessage = {
+    id: "demo-2",
+    role: "officer",
+    sourceText: demoTurns[1].sourceTextByLang.mr,
+    sourceLanguage: "mr",
+    translatedText: "ദയവായി വിഷമിക്കേണ്ട.",
+    targetLanguage: "ml",
+    englishBridge:
+      "Please don't worry, you are safe. Tell me what items were inside your bag, or if your watch or keys were lost.",
+    engine: "wikimedia-mint",
+    model: "indictrans2-indic-indic",
+    latencyMs: 210,
+    timestamp: "07:11 PM",
+    confirmedByUser: true,
+  };
+
+  const turn3Contents: ConversationMessage = {
+    id: "demo-3",
+    role: "citizen",
+    sourceText: demoTurns[2].sourceTextByLang.ml,
+    sourceLanguage: "ml",
+    translatedText: "काळ्या निळ्या पिशवीत माझे आधार कार्ड, मोबाईल फोन, रेल्वे तिकीट आणि रु.",
+    targetLanguage: "mr",
+    englishBridge: demoTurns[2].english,
+    engine: "wikimedia-mint",
+    model: "indictrans2-indic-indic",
+    latencyMs: 230,
+    timestamp: "07:12 PM",
+    confirmedByUser: true,
+  };
+
+  const turn4Officer: ConversationMessage = {
+    id: "demo-4",
+    role: "officer",
+    sourceText: demoTurns[3].sourceTextByLang.mr,
+    sourceLanguage: "mr",
+    translatedText: "നന്ദി, ഞാൻ ഈ വിവരങ്ങൾ രേഖപ്പെടുത്തിയിട്ടുണ്ട്.",
+    targetLanguage: "ml",
+    englishBridge: demoTurns[3].english,
+    engine: "wikimedia-mint",
+    model: "indictrans2-indic-indic",
+    latencyMs: 220,
+    timestamp: "07:13 PM",
+    confirmedByUser: true,
+  };
+
+  // Simulate state after Turn 1 auto-populated intake.itemsOrSymptoms = "handbag"
+  // and the user confirmed "handbag" before Turn 3 arrived.
+  const analysisAll4 = analyzeConversationForSetuAssist({
+    deskId: "police",
+    messages: [turn1, turn2OfficerWithUnreportedItem, turn3Contents, turn4Officer],
+    intake: {
+      ...EMPTY_INTAKE,
+      itemsOrSymptoms: "handbag",
+    },
+    confirmedFields: {
+      itemsOrSymptoms: true,
+    },
+    confirmedValues: {
+      itemsOrSymptoms: "handbag",
+    },
+    manualEditedFields: {},
+  });
+
+  const belongings = analysisAll4.fields.find((f) => f.key === "itemsOrSymptoms")!;
+  assert.equal(
+    belongings.value,
+    "handbag, Aadhaar card, mobile phone, train ticket, ₹2,000 cash"
+  );
+  // Officer-only items ("watch", "keys") must NOT be extracted
+  assert.equal(belongings.value.toLowerCase().includes("watch"), false);
+  assert.equal(belongings.value.toLowerCase().includes("keys"), false);
+  // Expanding a previously confirmed field ("handbag") requires re-confirmation
+  assert.equal(belongings.status, "needs_confirmation");
+  // Multi-source linkage includes both citizen turns (demo-1 and demo-3)
+  assert.deepEqual(
+    belongings.sources.map((s) => s.messageId),
+    ["demo-1", "demo-3"]
+  );
+
+  // Excluding the contents turn (demo-3) removes its items and source link
+  const excludedTurn3Analysis = analyzeConversationForSetuAssist({
+    deskId: "police",
+    messages: [
+      turn1,
+      turn2OfficerWithUnreportedItem,
+      { ...turn3Contents, confirmedByUser: false },
+      turn4Officer,
+    ],
+    intake: {
+      ...EMPTY_INTAKE,
+      itemsOrSymptoms: belongings.value,
+    },
+    confirmedFields: {},
+    manualEditedFields: {},
+  });
+
+  const belongingsAfterExclude = excludedTurn3Analysis.fields.find(
+    (f) => f.key === "itemsOrSymptoms"
+  )!;
+  assert.equal(belongingsAfterExclude.value, "handbag");
+  assert.deepEqual(
+    belongingsAfterExclude.sources.map((s) => s.messageId),
+    ["demo-1"]
+  );
+
+  // Preserving a manual edit in Prepare Complaint even when later turns arrive
+  const manualEditAnalysis = analyzeConversationForSetuAssist({
+    deskId: "police",
+    messages: [turn1, turn2OfficerWithUnreportedItem, turn3Contents, turn4Officer],
+    intake: {
+      ...EMPTY_INTAKE,
+      itemsOrSymptoms: "Blue handbag with Aadhaar card and phone (verified at desk)",
+    },
+    confirmedFields: { itemsOrSymptoms: true },
+    confirmedValues: {
+      itemsOrSymptoms: "Blue handbag with Aadhaar card and phone (verified at desk)",
+    },
+    manualEditedFields: { itemsOrSymptoms: true },
+  });
+
+  const manualBelongings = manualEditAnalysis.fields.find(
+    (f) => f.key === "itemsOrSymptoms"
+  )!;
+  assert.equal(
+    manualBelongings.value,
+    "Blue handbag with Aadhaar card and phone (verified at desk)"
+  );
+  assert.equal(manualBelongings.status, "confirmed");
+
+  // Full reviewed belongings carry into Prepare Complaint summary and Draft Statement text
+  const fullSummaryEn = buildEnglishIntakeSummary("police", {
+    ...EMPTY_INTAKE,
+    category: "Lost Property / Documents",
+    incidentLocation: "Dadar station platform 4",
+    incidentTime: "about thirty minutes ago",
+    itemsOrSymptoms: belongings.value,
+  });
+  assert.match(
+    fullSummaryEn,
+    /handbag, Aadhaar card, mobile phone, train ticket, ₹2,000 cash/
+  );
+});
+
 test("translator validates bad inputs and handles identity language cleanly", async () => {
   await assert.rejects(
     () =>

@@ -278,11 +278,19 @@ export function SetuAssistPanel({
                     </p>
                   )}
 
-                  {field.sourceQuote && (
-                    <p className="mt-1.5 truncate text-[11px] text-stone-500">
-                      Source ({field.sourceRole === "citizen" ? "Citizen" : "Officer"}{" "}
-                      {field.sourceTimestamp}): &ldquo;{field.sourceQuote}&rdquo;
-                    </p>
+                  {field.sources && field.sources.length > 0 && (
+                    <div className="mt-2 space-y-1">
+                      {field.sources.map((src) => (
+                        <p
+                          key={src.messageId}
+                          className="truncate text-[11px] text-stone-500"
+                          title={src.quote}
+                        >
+                          Source ({src.role === "citizen" ? "Citizen" : "Officer"}{" "}
+                          {src.timestamp}): &ldquo;{src.quote}&rdquo;
+                        </p>
+                      ))}
+                    </div>
                   )}
                 </div>
               );

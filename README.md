@@ -8,7 +8,7 @@ Bhasha Setu is a voice-first, zero-API-key multilingual public-service assistanc
 
 Its primary scenario empowers a Malayalam-speaking visitor from Kerala in Mumbai to communicate clearly with a Marathi-speaking police officer through two-way voice translation, **Setu Assist** contextual intake intelligence, localized dual-speaker panels, and a **Bilingual Draft Statement**.
 
----
+---~
 
 ## Key Capabilities
 
