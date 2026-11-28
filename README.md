@@ -75,3 +75,5 @@ docker compose up --build
 ```
 
 Standard Next.js App Router API routes (`nodejs` runtime, zero required env vars) also deploy directly to Vercel.
+
+AUTHOR - AKSHAY BHIKAJI KHAPARE
